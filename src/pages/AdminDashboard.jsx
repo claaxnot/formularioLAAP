@@ -64,6 +64,7 @@ export default function AdminDashboard() {
   const [statsFilter, setStatsFilter] = useState('all'); // 'all', '3M', '4M'
   const [waitlistFilter, setWaitlistFilter] = useState('all'); // 'all', o id_electivo
   const [waitlistLevelFilter, setWaitlistLevelFilter] = useState('all'); // 'all', '3M', '4M'
+  const [waitlist4MSortMode, setWaitlist4MSortMode] = useState('inscripcion'); // 'inscripcion' | 'original'
   const [waitlistTableSearchQuery, setWaitlistTableSearchQuery] = useState('');
   const [postulacionesTableSearchQuery, setPostulacionesTableSearchQuery] = useState('');
   const [mantenimientoStudentSearch, setMantenimientoStudentSearch] = useState('');
@@ -150,6 +151,62 @@ export default function AdminDashboard() {
       timeZone: 'America/Santiago',
       day: '2-digit', month: '2-digit', year: 'numeric',
       hour: '2-digit', minute: '2-digit', second: '2-digit'
+    });
+  };
+
+  const parseUtcMs = (dateStr) => {
+    if (!dateStr) return Number.MAX_SAFE_INTEGER;
+    const utcStr = (dateStr.endsWith('Z') || dateStr.includes('+')) ? dateStr : dateStr + 'Z';
+    const ms = new Date(utcStr).getTime();
+    return Number.isNaN(ms) ? Number.MAX_SAFE_INTEGER : ms;
+  };
+
+  // Obtiene la fecha/hora de inscripción más temprana de un estudiante en sus electivos (o null si aún no se inscribe)
+  const getStudentInscriptionDate = (alumnoId) => {
+    const stPosts = postulaciones.filter(p => p.alumno_id === alumnoId && p.created_at);
+    if (stPosts.length === 0) return null;
+    let earliest = stPosts[0].created_at;
+    let earliestMs = parseUtcMs(earliest);
+    for (let i = 1; i < stPosts.length; i++) {
+      const ms = parseUtcMs(stPosts[i].created_at);
+      if (ms < earliestMs) {
+        earliestMs = ms;
+        earliest = stPosts[i].created_at;
+      }
+    }
+    return earliest;
+  };
+
+  // Ordena listas de espera aplicando la regla especial SOLO para 4° Medio (4M):
+  // - 4M: manda la fecha de inscripción en electivos (más antiguo primero);
+  //       si no tiene inscripción, queda al final ordenado por su horario de lista de espera.
+  // - 3M: conserva intacto el orden original de lista de espera (w.created_at).
+  // (En Supabase el campo lista_espera.created_at nunca se altera, sirviendo siempre como respaldo).
+  const sortWaitlistItems = (items, useOriginalOrderFor4M = false) => {
+    return [...items].sort((a, b) => {
+      const elA = electives.find(e => e.id === a.electivo_id);
+      const elB = electives.find(e => e.id === b.electivo_id);
+      const is4MA = elA?.nivel_destino === '4M';
+      const is4MB = elB?.nivel_destino === '4M';
+
+      const getSortKey = (w, is4M) => {
+        const wlMs = parseUtcMs(w.created_at);
+        if (!is4M || useOriginalOrderFor4M) {
+          return { group: 0, primaryMs: wlMs, tieMs: wlMs };
+        }
+        const postDate = getStudentInscriptionDate(w.alumno_id);
+        if (postDate) {
+          return { group: 0, primaryMs: parseUtcMs(postDate), tieMs: wlMs };
+        }
+        return { group: 1, primaryMs: wlMs, tieMs: wlMs };
+      };
+
+      const keyA = getSortKey(a, is4MA);
+      const keyB = getSortKey(b, is4MB);
+
+      if (keyA.group !== keyB.group) return keyA.group - keyB.group;
+      if (keyA.primaryMs !== keyB.primaryMs) return keyA.primaryMs - keyB.primaryMs;
+      return keyA.tieMs - keyB.tieMs;
     });
   };
   useEffect(() => {
@@ -1068,6 +1125,133 @@ export default function AdminDashboard() {
     }
   };
 
+  // Exportar respaldo completo de Listas de Espera 4° Medio (Orden por Inscripción vs Orden Original de Espera)
+  const handleExportWaitlist4MBackup = () => {
+    try {
+      const wl4M = waitlist.filter(w => {
+        const el = electives.find(e => e.id === w.electivo_id);
+        return el?.nivel_destino === '4M';
+      });
+
+      if (wl4M.length === 0) {
+        showToast("No hay registros de lista de espera para 4° Medio.", "info");
+        return;
+      }
+
+      const wb = XLSX.utils.book_new();
+
+      // Agrupar por asignatura 4M para calcular posiciones exactas por electivo
+      const electives4M = electives
+        .filter(e => e.nivel_destino === '4M' && wl4M.some(w => w.electivo_id === e.id))
+        .sort((a, b) => {
+          const hA = horarios.find(h => String(h.id) === String(a.horario_id))?.orden || 0;
+          const hB = horarios.find(h => String(h.id) === String(b.horario_id))?.orden || 0;
+          if (hA !== hB) return hA - hB;
+          return a.nombre.localeCompare(b.nombre);
+        });
+
+      const compRows = [
+        [
+          "Asignatura (4° Medio)",
+          "Horario",
+          "Pos. Nueva (Por Inscripción)",
+          "Pos. Original (Lista Espera)",
+          "RUT",
+          "Estudiante",
+          "Curso Actual",
+          "Correo",
+          "Estado Inscripción",
+          "Fecha Inscripción Electivos",
+          "Fecha Original Lista Espera (Respaldo)"
+        ]
+      ];
+
+      const origRows = [
+        [
+          "Asignatura (4° Medio)",
+          "Horario",
+          "Pos. Original (Lista Espera)",
+          "RUT",
+          "Estudiante",
+          "Curso Actual",
+          "Correo",
+          "Fecha Original Lista Espera (Respaldo)",
+          "Fecha Inscripción Electivos"
+        ]
+      ];
+
+      electives4M.forEach(el => {
+        const elItems = wl4M.filter(w => w.electivo_id === el.id);
+        const sortedByInscription = sortWaitlistItems(elItems, false);
+        const sortedOriginal = sortWaitlistItems(elItems, true);
+
+        const origPosMap = new Map();
+        sortedOriginal.forEach((w, idx) => origPosMap.set(w.id, idx + 1));
+
+        const hName = getScheduleName(el.horario_id);
+
+        sortedByInscription.forEach((w, idx) => {
+          const st = students.find(s => s.id === w.alumno_id);
+          const postDate = getStudentInscriptionDate(w.alumno_id);
+          compRows.push([
+            el.nombre,
+            hName,
+            idx + 1,
+            origPosMap.get(w.id) || '',
+            st?.rut || '—',
+            st ? formatNombre(st.nombre_completo).toUpperCase() : '—',
+            st?.curso_actual || '—',
+            st?.correo || '—',
+            postDate ? 'Inscrito' : 'Sin inscripción (al final)',
+            postDate ? formatChileanTime(postDate) : 'Sin inscripción',
+            formatChileanTime(w.created_at)
+          ]);
+        });
+
+        sortedOriginal.forEach((w, idx) => {
+          const st = students.find(s => s.id === w.alumno_id);
+          const postDate = getStudentInscriptionDate(w.alumno_id);
+          origRows.push([
+            el.nombre,
+            hName,
+            idx + 1,
+            st?.rut || '—',
+            st ? formatNombre(st.nombre_completo).toUpperCase() : '—',
+            st?.curso_actual || '—',
+            st?.correo || '—',
+            formatChileanTime(w.created_at),
+            postDate ? formatChileanTime(postDate) : 'Sin inscripción'
+          ]);
+        });
+      });
+
+      const autoFit = (rows) => {
+        const ws = XLSX.utils.aoa_to_sheet(rows);
+        ws['!views'] = [{ state: 'frozen', ySplit: 1 }];
+        const cols = rows[0].map((_, c) => {
+          let maxLen = 12;
+          rows.forEach(r => {
+            const v = r[c] !== undefined && r[c] !== null ? String(r[c]) : '';
+            if (v.length > maxLen) maxLen = v.length;
+          });
+          return { wch: Math.min(maxLen + 3, 45) };
+        });
+        ws['!cols'] = cols;
+        return ws;
+      };
+
+      XLSX.utils.book_append_sheet(wb, autoFit(compRows), "Orden Inscripcion 4M");
+      XLSX.utils.book_append_sheet(wb, autoFit(origRows), "Respaldo Original 4M");
+
+      const dateSuffix = new Date().toISOString().split('T')[0];
+      XLSX.writeFile(wb, `Respaldo_ListaEspera_4M_${dateSuffix}.xlsx`);
+      showToast("Respaldo Excel de Listas de Espera 4° Medio descargado.", "success");
+    } catch (err) {
+      console.error("Error exportando respaldo 4M:", err);
+      showToast("Error al exportar respaldo: " + err.message, "error");
+    }
+  };
+
   // Exportar reporte de Roster por nivel (3M o 4M) a formato Excel (.xlsx) con múltiples pestañas
   const handleExportExcel = (nivelDestino) => {
     try {
@@ -1150,7 +1334,10 @@ export default function AdminDashboard() {
         });
 
         // --- AGREGAR LISTA DE ESPERA ---
-        const elWaitlist = waitlist.filter(w => w.electivo_id === el.id);
+        const rawElWaitlist = waitlist.filter(w => w.electivo_id === el.id);
+        const elWaitlist = nivelDestino === '4M'
+          ? sortWaitlistItems(rawElWaitlist, false)
+          : rawElWaitlist;
         if (elWaitlist.length > 0) {
           sheetRows.push([]); // Fila vacía para separar
           sheetRows.push(["LISTA DE ESPERA", "", "", "", "", "", "", ...Array(30).fill("")]);
@@ -1159,7 +1346,13 @@ export default function AdminDashboard() {
           elWaitlist.forEach((w, index) => {
             const st = students.find(s => s.id === w.alumno_id);
             if (st) {
-              const dateStr = formatChileanTime(w.created_at);
+              let dateStr = formatChileanTime(w.created_at);
+              if (nivelDestino === '4M') {
+                const postDate = getStudentInscriptionDate(w.alumno_id);
+                dateStr = postDate
+                  ? formatChileanTime(postDate)
+                  : `${formatChileanTime(w.created_at)} (Sin inscr.)`;
+              }
               sheetRows.push([
                 index + 1,
                 "",
@@ -2525,23 +2718,43 @@ export default function AdminDashboard() {
         {activeTab === 'lista_espera' && (
           <div className="admin-tab-content animate-fadeIn">
             <div className="admin-section-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
                 <div>
                   <h2>Alumnos Registrados en Lista de Espera</h2>
-                  <p style={{ margin: 0 }}>Seguimiento de estudiantes en cola de espera por falta de vacante.</p>
+                  <p style={{ margin: 0 }}>
+                    Seguimiento de estudiantes en cola de espera por falta de vacante.
+                    {waitlistLevelFilter !== '3M' && (
+                      <span style={{ display: 'block', marginTop: '4px', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                        <strong>Regla 4° Medio:</strong> {waitlist4MSortMode === 'inscripcion'
+                          ? 'Ordenados por horario de inscripción en electivos (sin inscripción quedan al final por su hora de espera). Los datos originales permanecen respaldados.'
+                          : 'Mostrando orden original de respaldo (hora de ingreso a lista de espera).'}
+                      </span>
+                    )}
+                  </p>
                 </div>
-                <button
-                  className="laap-btn-primary"
-                  onClick={() => {
-                    setWaitlistSearchQuery('');
-                    setManualWaitlistStudent(null);
-                    setShowManualWaitlistModal(true);
-                  }}
-                  style={{ height: '37px', padding: '0 16px', display: 'flex', alignItems: 'center', gap: '6px' }}
-                >
-                  <Clock size={16} />
-                  <span>+ Añadir a Espera</span>
-                </button>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    className="laap-btn-success"
+                    onClick={handleExportWaitlist4MBackup}
+                    title="Descarga un Excel con el orden nuevo y el respaldo original de las listas de espera de 4° Medio"
+                    style={{ height: '37px', padding: '0 14px', margin: 0, display: 'flex', alignItems: 'center', gap: '6px', backgroundColor: '#0d9488', borderColor: '#0d9488' }}
+                  >
+                    <FileSpreadsheet size={16} />
+                    <span>Respaldo 4°M</span>
+                  </button>
+                  <button
+                    className="laap-btn-primary"
+                    onClick={() => {
+                      setWaitlistSearchQuery('');
+                      setManualWaitlistStudent(null);
+                      setShowManualWaitlistModal(true);
+                    }}
+                    style={{ height: '37px', padding: '0 16px', display: 'flex', alignItems: 'center', gap: '6px' }}
+                  >
+                    <Clock size={16} />
+                    <span>+ Añadir a Espera</span>
+                  </button>
+                </div>
               </div>
 
               <div style={{
@@ -2589,6 +2802,30 @@ export default function AdminDashboard() {
                     <option value="4M">4° Medio (Para actuales 3ros)</option>
                   </select>
                 </div>
+
+                {waitlistLevelFilter !== '3M' && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <label htmlFor="waitlist4MSortMode" style={{ fontWeight: 'bold', fontSize: '13px', color: 'var(--text-secondary)' }}>Orden 4°M:</label>
+                    <select
+                      id="waitlist4MSortMode"
+                      value={waitlist4MSortMode}
+                      onChange={(e) => setWaitlist4MSortMode(e.target.value)}
+                      style={{
+                        padding: '8px 12px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--border-color)',
+                        backgroundColor: 'var(--bg-input)',
+                        color: 'var(--text-primary)',
+                        fontSize: '13px',
+                        fontWeight: 'bold',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <option value="inscripcion">Por inscripción electivos (Activo)</option>
+                      <option value="original">Orden original espera (Respaldo)</option>
+                    </select>
+                  </div>
+                )}
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <label htmlFor="waitlistFilter" style={{ fontWeight: 'bold', fontSize: '13px', color: 'var(--text-secondary)' }}>Filtrar por Asignatura:</label>
@@ -2670,6 +2907,7 @@ export default function AdminDashboard() {
                 <table className="laap-admin-table">
                   <thead>
                     <tr>
+                      <th style={{ width: '44px', textAlign: 'center' }}>#</th>
                       <th>Estudiante</th>
                       <th>Curso</th>
                       <th>Asignatura Solicitada</th>
@@ -2706,16 +2944,21 @@ export default function AdminDashboard() {
                         });
                       }
 
+                      // 4. Ordenar (4° Medio usa orden de inscripción en electivos salvo que se active el respaldo original; 3° Medio no cambia)
+                      filteredWaitlist = sortWaitlistItems(filteredWaitlist, waitlist4MSortMode === 'original');
+
                       if (filteredWaitlist.length === 0) {
                         return (
                           <tr>
-                            <td colSpan="6" style={{ textAlign: 'center', padding: '24px' }}>No hay registros disponibles.</td>
+                            <td colSpan="7" style={{ textAlign: 'center', padding: '24px' }}>No hay registros disponibles.</td>
                           </tr>
                         );
                       }
-                      return filteredWaitlist.map(w => {
+                      return filteredWaitlist.map((w, idx) => {
                         const matchedElective = electives.find(e => e.id === w.electivo_id) || {};
+                        const is4M = matchedElective.nivel_destino === '4M';
                         const targetHorarioId = matchedElective.horario_id;
+                        const studentInscriptionDate = is4M ? getStudentInscriptionDate(w.alumno_id) : null;
                         
                         // Buscar la postulación actual del alumno en ese horario
                         const currentPostulacion = postulaciones.find(p => p.alumno_id === w.alumno_id && String(p.horario_id) === String(targetHorarioId));
@@ -2732,6 +2975,9 @@ export default function AdminDashboard() {
 
                         return (
                           <tr key={w.id}>
+                            <td style={{ textAlign: 'center', fontWeight: 'bold', color: 'var(--text-secondary)' }}>
+                              {idx + 1}
+                            </td>
                             <td>
                               <strong>{getAlumnoName(w.alumno_id)}</strong><br />
                               <small style={{ display: 'block', color: 'var(--text-secondary)' }}>{getAlumnoEmail(w.alumno_id)}</small>
@@ -2740,7 +2986,34 @@ export default function AdminDashboard() {
                             <td>{getAlumnoCurso(w.alumno_id)}</td>
                             <td><strong>{getElectiveName(w.electivo_id)}</strong></td>
                             <td>{getScheduleName(targetHorarioId || 1)}</td>
-                            <td>{formatChileanTime(w.created_at)}</td>
+                            <td>
+                              {is4M && waitlist4MSortMode === 'inscripcion' ? (
+                                studentInscriptionDate ? (
+                                  <div>
+                                    <div style={{ fontWeight: '600' }}>{formatChileanTime(studentInscriptionDate)}</div>
+                                    <small style={{ display: 'block', color: 'var(--text-secondary)', fontSize: '11px' }}>
+                                      Espera orig.: {formatChileanTime(w.created_at)}
+                                    </small>
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <div style={{ fontWeight: '600' }}>{formatChileanTime(w.created_at)}</div>
+                                    <small style={{ display: 'block', color: '#d97706', fontSize: '11px', fontWeight: '600' }}>
+                                      Sin inscripción (horario espera)
+                                    </small>
+                                  </div>
+                                )
+                              ) : (
+                                <div>
+                                  <div>{formatChileanTime(w.created_at)}</div>
+                                  {is4M && studentInscriptionDate && (
+                                    <small style={{ display: 'block', color: 'var(--text-secondary)', fontSize: '11px' }}>
+                                      Inscripción: {formatChileanTime(studentInscriptionDate)}
+                                    </small>
+                                  )}
+                                </div>
+                              )}
+                            </td>
                             <td>
                               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                                 <button
